@@ -180,83 +180,50 @@ fn hash_root_crate<'s>(
 
     let path_dependency_hashes = Arc::new(Mutex::new(BTreeSet::new()));
 
-    collect_deps(
-        &root_node.deps,
-        package_map,
-        packages_to_nodes,
-        &mut collected_package_hashes,
-        &path_dependency_hashes,
-        scope,
-    );
+    let mut deps_to_walk = root_node.deps.iter().collect::<Vec<_>>();
+    while let Some(dep) = deps_to_walk.pop() {
+        let node = packages_to_nodes[&dep.pkg];
 
-    fn collect_deps<'a, 's>(
-        deps: &'a [NodeDep],
-        package_map: &HashMap<&PackageId, &'s Package>,
-        packages_to_nodes: &HashMap<&PackageId, &'a Node>,
-        collected_package_hashes: &mut BTreeMap<&'a PackageId, blake3::Hasher>,
-        path_dependency_hashes: &Arc<Mutex<BTreeSet<Key>>>,
-        scope: &rayon::Scope<'s>,
-    ) {
-        for dep in deps {
-            let node = packages_to_nodes[&dep.pkg];
-
-            match collected_package_hashes.entry(&dep.pkg) {
-                Entry::Vacant(entry) => {
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update(dep.pkg.repr.as_bytes());
-                    for feature in &node.features {
-                        hasher.update(feature.as_bytes());
-                    }
-                    entry.insert(hasher);
+        match collected_package_hashes.entry(&dep.pkg) {
+            Entry::Vacant(entry) => {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(dep.pkg.repr.as_bytes());
+                for feature in &node.features {
+                    hasher.update(feature.as_bytes());
                 }
-                Entry::Occupied(entry) => {
-                    let hasher = entry.into_mut();
-                    for feature in &node.features {
-                        hasher.update(feature.as_bytes());
-                    }
-                    continue;
-                }
+                entry.insert(hasher);
             }
-
-            let package_info = package_map[&dep.pkg];
-
-            if package_info.source.is_none() {
-                trace!("hashing local project `{}`", dep.pkg);
-
-                scope.spawn({
-                    let package_path = package_info
-                        .manifest_path
-                        .parent()
-                        .expect("couldn't get parent path for local dependency");
-                    let path_dependency_hashes = Arc::clone(path_dependency_hashes);
-                    move |_| {
-                        let hash = hash_directory(package_path.as_std_path());
-                        path_dependency_hashes
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(Key(hash));
-                    }
-                });
-
-                collect_deps(
-                    &node.deps,
-                    package_map,
-                    packages_to_nodes,
-                    collected_package_hashes,
-                    path_dependency_hashes,
-                    scope,
-                );
-            } else {
-                collect_deps(
-                    &node.deps,
-                    package_map,
-                    packages_to_nodes,
-                    collected_package_hashes,
-                    path_dependency_hashes,
-                    scope,
-                );
+            Entry::Occupied(entry) => {
+                let hasher = entry.into_mut();
+                for feature in &node.features {
+                    hasher.update(feature.as_bytes());
+                }
+                continue;
             }
         }
+
+        let package_info = package_map[&dep.pkg];
+
+        if package_info.source.is_none() {
+            trace!("hashing local project `{}`", dep.pkg);
+
+            scope.spawn({
+                let package_path = package_info
+                    .manifest_path
+                    .parent()
+                    .expect("couldn't get parent path for local dependency");
+                let path_dependency_hashes = Arc::clone(&path_dependency_hashes);
+                move |_| {
+                    let hash = hash_directory(package_path.as_std_path());
+                    path_dependency_hashes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(Key(hash));
+                }
+            });
+        }
+
+        deps_to_walk.extend(&node.deps);
     }
 
     eprintln!(
